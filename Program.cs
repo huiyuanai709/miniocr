@@ -693,32 +693,54 @@ app.MapPost("/ocr", async Task<IResult> (
     }
 
     dpi ??= config.DefaultDpi;
-    bool verbose = WantsVerbose(httpRequest);
+    OcrPresentation presentation;
+    try
+    {
+        presentation = OcrPresentation.Read(httpRequest, body, form: null);
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.Json(
+            new ChallengeAckResponse { Ok = false, Error = ex.Message },
+            AppJsonContext.Relaxed.ChallengeAckResponse,
+            statusCode: StatusCodes.Status400BadRequest);
+    }
+
+    OcrCallOptions? call = presentation.ToCall();
 
     if (files.Count == 0 && !string.IsNullOrWhiteSpace(body.Path))
     {
         try
         {
-            byte[] pdf = LocalPdfFile.ReadAllBytes(body.Path);
-            using RentedBuffer buffer = LocalPdfFile.RentCopy(pdf);
+            OcrInput.Loaded loaded = OcrInput.ReadPath(body.Path);
+            string downloadMode = loaded.IsImage ? "local-image" : "local-file";
             using IDisposable? traceScope = ocrTrace.Enabled
                 ? OcrTraceLog.BeginScope(requestId, "ocr", "f1", body.TeamId)
                 : null;
-            OcrResponse ocr = await pipeline
-                .ProcessAsync(buffer, downloadMs: 0, downloadMode: "local-file", ct, dpi, pages: pageSpec)
-                .ConfigureAwait(false);
+            OcrResponse ocr = loaded.IsImage
+                ? await pipeline.ProcessImageAsync(loaded.Bytes, downloadMs: 0, downloadMode, ct, pageSpec, call)
+                    .ConfigureAwait(false)
+                : await RunLocalPdfAsync(loaded.Bytes).ConfigureAwait(false);
 
             if (ocrTrace.Enabled)
             {
                 ocrTrace.Text(
                     "ocr", requestId, "f1", url: null, ocr.PageCount, OcrTracePages.Copy(ocr.Pages),
-                    body.TeamId, "local-file", path: body.Path,
+                    body.TeamId, downloadMode, path: body.Path,
                     requestedPages: ocr.RequestedPages, processedPages: ocr.ProcessedPages,
                     documentPages: ocr.DocumentPages, bytesFetched: ocr.BytesFetched,
                     rangeReads: ocr.RangeReads);
             }
 
-            return FinishDebug(body.TeamId, body.Key, "f1", ocr, verbose, config.Mode);
+            return FinishDebug(body.TeamId, body.Key, "f1", ocr, presentation, config.Mode, call);
+
+            async Task<OcrResponse> RunLocalPdfAsync(byte[] pdf)
+            {
+                using RentedBuffer buffer = LocalPdfFile.RentCopy(pdf);
+                return await pipeline
+                    .ProcessAsync(buffer, downloadMs: 0, downloadMode: "local-file", ct, dpi, pages: pageSpec, call: call)
+                    .ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or FileNotFoundException or InvalidOperationException)
         {
@@ -745,13 +767,17 @@ app.MapPost("/ocr", async Task<IResult> (
                 Ok = false,
                 Error = challenge.Enabled
                     ? "Required: files[{fileId}] (url optional when the challenge resource directory is set), " +
-                      "legacy { url, dpi? }, or { path } (local PDF, non-ASCII paths ok). " +
+                      "legacy { url, dpi? }, or { path } (local PDF or image, non-ASCII paths ok). " +
                       "Optional: teamId, key, callbackUrl (ignored for sync), pages (1-10, 5-12, or 1,3,5-8; ?pages= does the same). " +
-                      "Add ?verbose=1 for page text and ms/page."
+                      "Add ?verbose=1 for page text and ms/page. " +
+                      "Images (png, jpeg, webp, bmp, tiff) use the same path, url, or upload fields. " +
+                      "?bbox=1 adds line boxes; ?overlay=1 returns a PNG; ?view=1 returns an HTML comparison."
                     : "Required: files[{fileId,url}] (competition shape), legacy { url, dpi? }, " +
-                      "or { path } (local PDF, non-ASCII paths ok). " +
+                      "or { path } (local PDF or image, non-ASCII paths ok). " +
                       "Optional: teamId, key, callbackUrl (ignored for sync), pages (1-10, 5-12, or 1,3,5-8; ?pages= does the same). " +
-                      "Add ?verbose=1 for page text and ms/page.",
+                      "Add ?verbose=1 for page text and ms/page. " +
+                      "Images (png, jpeg, webp, bmp, tiff, 50 MB) are one page. " +
+                      "?bbox=1 adds line boxes; ?overlay=1 returns a PNG; ?view=1 returns an HTML comparison.",
             },
             AppJsonContext.Relaxed.ChallengeAckResponse,
             statusCode: StatusCodes.Status400BadRequest);
@@ -764,6 +790,19 @@ app.MapPost("/ocr", async Task<IResult> (
     Exception? pipelineError = null;
     try
     {
+        if (files.Count > 1 && presentation.WantsGeometry)
+            throw new InvalidOperationException("bbox, overlay, and view accept one file.");
+
+        foreach (ChallengeFileRef file in files)
+        {
+            if (file.Url is not null && OcrInput.DefinitelyImageUrl(file.Url) && files.Count > 1)
+                throw new InvalidOperationException("Image input accepts one file per request.");
+        }
+
+        OcrResponse? imageOcr = await TrySingleImageAsync().ConfigureAwait(false);
+        if (imageOcr is not null)
+            single = imageOcr;
+        else
         await SequentialPdfOverlap.RunAsync(
             files.Count,
             StartDebugFileAsync,
@@ -783,7 +822,7 @@ app.MapPost("/ocr", async Task<IResult> (
     {
         logger.LogWarning(ex, "Debug /ocr download failed");
         return Results.Json(
-            new ChallengeAckResponse { Ok = false, Error = "Failed to download PDF: " + ex.Message },
+            new ChallengeAckResponse { Ok = false, Error = "Failed to download the file: " + ex.Message },
             AppJsonContext.Relaxed.ChallengeAckResponse,
             statusCode: StatusCodes.Status502BadGateway);
     }
@@ -810,8 +849,11 @@ app.MapPost("/ocr", async Task<IResult> (
             statusCode: StatusCodes.Status500InternalServerError);
     }
 
-    if (verbose && single is not null)
-        return FinishDebug(body.TeamId, body.Key, files[0].FileId ?? "f1", single, verbose: true, config.Mode);
+    if (files.Count == 1 && single is not null &&
+        (presentation.Verbose || presentation.WantsGeometry || OcrInput.IsImageDownloadMode(single.DownloadMode)))
+    {
+        return FinishDebug(body.TeamId, body.Key, files[0].FileId ?? "f1", single, presentation, config.Mode, call);
+    }
 
     ChallengeCallbackBody callbackShaped = new()
     {
@@ -819,6 +861,44 @@ app.MapPost("/ocr", async Task<IResult> (
         Key = string.IsNullOrWhiteSpace(body.Key) ? "debug" : body.Key.Trim(),
         Result = [.. results],
     };
+
+    async Task<OcrResponse?> TrySingleImageAsync()
+    {
+        if (files.Count != 1)
+            return null;
+        ChallengeFileRef file = files[0];
+        ChallengeResourceFiles.SourceDecision decision =
+            ChallengeResourceFiles.Decide(resourceDir, file.FileId, file.Url);
+        if (decision.Kind != ChallengeResourceFiles.SourceKind.Remote || string.IsNullOrWhiteSpace(decision.Url))
+            return null;
+        if (OcrInput.DefinitelyPdfUrl(decision.Url))
+            return null;
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        byte[]? image = await ImageDownload.TryAsync(downloader.Http, logger, decision.Url, ct).ConfigureAwait(false);
+        sw.Stop();
+        if (image is null)
+            return null;
+
+        string fileId = file.FileId ?? "f1";
+        using IDisposable? traceScope = ocrTrace.Enabled
+            ? OcrTraceLog.BeginScope(requestId, "ocr", fileId, body.TeamId)
+            : null;
+        OcrResponse ocr = await pipeline
+            .ProcessImageAsync(image, sw.Elapsed.TotalMilliseconds, "http-image", ct, pageSpec, call)
+            .ConfigureAwait(false);
+        if (ocrTrace.Enabled)
+        {
+            ocrTrace.Text(
+                "ocr", requestId, fileId, decision.Url, ocr.PageCount, OcrTracePages.Copy(ocr.Pages),
+                body.TeamId, "http-image",
+                requestedPages: ocr.RequestedPages, processedPages: ocr.ProcessedPages,
+                documentPages: ocr.DocumentPages, bytesFetched: ocr.BytesFetched,
+                rangeReads: ocr.RangeReads);
+        }
+
+        return ocr;
+    }
 
     async Task<SequentialPdfOverlap.Started?> StartDebugFileAsync(int index, CancellationToken token)
     {
@@ -891,8 +971,8 @@ app.MapPost("/ocr", async Task<IResult> (
         try
         {
             run = remote is not null
-                ? pipeline.Start(remote, token, dpi, sourceUrl, pageSpec)
-                : pipeline.Start(buffer!, downloadMs, downloadMode, token, dpi, sourceUrl, pageSpec);
+                ? pipeline.Start(remote, token, dpi, sourceUrl, pageSpec, call)
+                : pipeline.Start(buffer!, downloadMs, downloadMode, token, dpi, sourceUrl, pageSpec, call);
         }
         catch
         {
@@ -1004,14 +1084,15 @@ app.MapPost("/ocr/upload", async Task<IResult> (
     }
 
     dpi ??= config.DefaultDpi;
-    bool verbose = WantsVerbose(httpRequest);
     string? formPages = form.TryGetValue("pages", out Microsoft.Extensions.Primitives.StringValues pagesForm)
         ? pagesForm.FirstOrDefault() ?? ""
         : null;
     PdfPageSpec? pageSpec;
+    OcrPresentation presentation;
     try
     {
         pageSpec = PdfPageSpec.Combine(formPages, QueryPages(httpRequest));
+        presentation = OcrPresentation.Read(httpRequest, body: null, form);
     }
     catch (ArgumentException ex)
     {
@@ -1021,56 +1102,48 @@ app.MapPost("/ocr/upload", async Task<IResult> (
             statusCode: StatusCodes.Status400BadRequest);
     }
 
+    OcrCallOptions? call = presentation.ToCall();
     string requestId = OcrTraceLog.NewRequestId();
     string? uploadName = null;
     string? uploadPath = null;
 
     try
     {
-        byte[] pdf;
+        OcrInput.Loaded loaded;
         if (form.Files.Count > 0)
         {
             IFormFile file = form.Files[0];
             if (file.Length > LocalPdfFile.MaxBytes)
             {
                 return Results.Json(
-                    new ChallengeAckResponse { Ok = false, Error = "PDF exceeds 300 MB." },
+                    new ChallengeAckResponse { Ok = false, Error = "Upload exceeds 300 MB." },
                     AppJsonContext.Relaxed.ChallengeAckResponse,
                     statusCode: StatusCodes.Status400BadRequest);
             }
 
-            using var mem = new MemoryStream(file.Length > int.MaxValue ? 0 : (int)Math.Max(0, file.Length));
-            await file.CopyToAsync(mem, ct).ConfigureAwait(false);
-            pdf = mem.ToArray();
-            if (!LocalPdfFile.LooksLikePdf(pdf))
-            {
-                return Results.Json(
-                    new ChallengeAckResponse { Ok = false, Error = "Upload is not a PDF (missing %PDF header)." },
-                    AppJsonContext.Relaxed.ChallengeAckResponse,
-                    statusCode: StatusCodes.Status400BadRequest);
-            }
-
+            await using Stream upload = file.OpenReadStream();
+            loaded = await OcrInput.ReadUploadAsync(upload, file.Length, ct).ConfigureAwait(false);
             uploadName = file.FileName;
             logger.LogInformation(
-                "OCR upload: fileName={Name} bytes={Bytes}",
+                "OCR upload: fileName={Name} bytes={Bytes} image={Image}",
                 file.FileName,
-                pdf.Length);
+                loaded.Bytes.Length,
+                loaded.IsImage);
         }
         else if (form.TryGetValue("path", out Microsoft.Extensions.Primitives.StringValues pathVal) &&
                  !string.IsNullOrWhiteSpace(pathVal.FirstOrDefault()))
         {
             uploadPath = pathVal.ToString();
-            pdf = LocalPdfFile.ReadAllBytes(uploadPath);
+            loaded = OcrInput.ReadPath(uploadPath);
         }
         else
         {
             return Results.Json(
-                new ChallengeAckResponse { Ok = false, Error = "Provide a file field or a path field." },
+                new ChallengeAckResponse { Ok = false, Error = "Provide a file field or a path field (PDF or png, jpeg, webp, bmp, tiff)." },
                 AppJsonContext.Relaxed.ChallengeAckResponse,
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
-        using RentedBuffer buffer = LocalPdfFile.RentCopy(pdf);
         string fileId = "f1";
         if (form.TryGetValue("fileId", out Microsoft.Extensions.Primitives.StringValues idVal) &&
             !string.IsNullOrWhiteSpace(idVal.FirstOrDefault()))
@@ -1078,24 +1151,34 @@ app.MapPost("/ocr/upload", async Task<IResult> (
             fileId = idVal.ToString();
         }
 
+        string downloadMode = loaded.IsImage ? "upload-image" : "upload";
         using IDisposable? traceScope = ocrTrace.Enabled
             ? OcrTraceLog.BeginScope(requestId, "ocr-upload", fileId)
             : null;
-        OcrResponse ocr = await pipeline
-            .ProcessAsync(buffer, downloadMs: 0, downloadMode: "upload", ct, dpi, pages: pageSpec)
-            .ConfigureAwait(false);
+        OcrResponse ocr = loaded.IsImage
+            ? await pipeline.ProcessImageAsync(loaded.Bytes, downloadMs: 0, downloadMode, ct, pageSpec, call)
+                .ConfigureAwait(false)
+            : await RunUploadPdfAsync(loaded.Bytes).ConfigureAwait(false);
 
         if (ocrTrace.Enabled)
         {
             ocrTrace.Text(
                 "ocr-upload", requestId, fileId, url: null, ocr.PageCount, OcrTracePages.Copy(ocr.Pages),
-                downloadMode: "upload", path: uploadPath, fileName: uploadName,
+                downloadMode: downloadMode, path: uploadPath, fileName: uploadName,
                 requestedPages: ocr.RequestedPages, processedPages: ocr.ProcessedPages,
                 documentPages: ocr.DocumentPages, bytesFetched: ocr.BytesFetched,
                 rangeReads: ocr.RangeReads);
         }
 
-        return FinishDebug(teamId: 0, key: "debug", fileId, ocr, verbose, config.Mode);
+        return FinishDebug(teamId: 0, key: "debug", fileId, ocr, presentation, config.Mode, call);
+
+        async Task<OcrResponse> RunUploadPdfAsync(byte[] pdf)
+        {
+            using RentedBuffer buffer = LocalPdfFile.RentCopy(pdf);
+            return await pipeline
+                .ProcessAsync(buffer, downloadMs: 0, downloadMode: "upload", ct, dpi, pages: pageSpec, call: call)
+                .ConfigureAwait(false);
+        }
     }
     catch (Exception ex) when (ex is ArgumentException or FileNotFoundException or InvalidOperationException)
     {
@@ -1117,6 +1200,9 @@ app.MapPost("/ocr/upload", async Task<IResult> (
 app.MapGet("/", () => Results.Text(
     "MiniOcr local OCR API  (ChineseV6Tiny)\n" +
     "POST /ocr        sync OCR. {\"url\":\"https://.../file.pdf\"} or {\"path\":\"C:\\\\...\\\\file.pdf\"} / ?dpi=96\n" +
+    "                 A png, jpeg, webp, bmp, or tiff (50 MB, max edge 8192, 40e6 pixels) is one page (page 1).\n" +
+    "                 dpi does not rescale an image; the response dpi is 0 and width/height are the decoded pixels.\n" +
+    "                 The first TIFF frame is used. Alpha is flattened onto white. EXIF orientation is applied.\n" +
     "  pages          optional 1-based inclusive range. Omit it to OCR the whole PDF.\n" +
     "                 \"pages\":\"1-10\" (first 10), \"5-12\", \"1,3,5-8\", or \"pages\":[5,6,7,12]\n" +
     "                 Same value as ?pages= when the JSON field is omitted. Body wins when both are set.\n" +
@@ -1130,7 +1216,17 @@ app.MapGet("/", () => Results.Text(
     "                 then every node (including parallel render workers) OCRs only the requested pages.\n" +
     "  ?verbose=1 (or ?text=1) also returns page text, timings, requestedPages, processedPages, documentPages,\n" +
     "                 source (download mode), bytesFetched, and rangeReads for a Range session.\n" +
-    "POST /ocr/upload multipart file field, or form field path= (local PDF, Unicode paths ok). Optional form/query pages=\n" +
+    "                 PDF verbose still lists only pages that have contest rules. An image verbose lists that one page.\n" +
+    "  ?bbox=1        local Paddle only. Same debug JSON, every pipeline page, plus lines[{text, box, score}].\n" +
+    "                 box is four points {x,y} in raster pixels of that page (detector quad order).\n" +
+    "                 score is RecognitionScore (softmax). No threshold is applied.\n" +
+    "                 Text-layer pages keep source=textLayer and omit lines. wechat and llm return HTTP 400.\n" +
+    "                 JSON bbox/overlay/view true (or 1). Form bbox=1 overlay=1 view=1. Query wins as an opt-in.\n" +
+    "  ?overlay=1     image/png of one page with line boxes and a line index. overlayPage selects it (default: first).\n" +
+    "  ?view=1        text/html comparison: the page image, SVG boxes in the same pixels, text beside it.\n" +
+    "                 Hover or click a line to highlight its box. At most 12 pages; pass pages= to narrow.\n" +
+    "                 view wins over overlay. Cluster jobs stay text-only; these flags run on this process.\n" +
+    "POST /ocr/upload multipart file field, or form field path= (local PDF or image, Unicode paths ok). Optional form/query pages=\n" +
     "GET  /health\n" +
     "POST /challenge  optional batch callback (also POST /)\n" +
     "  {\"teamId\":123,\"key\":\"...\",\"callbackUrl\":\"https://...\",\"files\":[{\"fileId\":\"f1\",\"url\":\"https://...pdf\"}],\"pages\":\"1-10\"}\n" +
@@ -1188,9 +1284,6 @@ static string FirstLine(string message)
     return line.Length <= 240 ? line : line[..240];
 }
 
-static bool WantsVerbose(HttpRequest request) =>
-    request.Query.ContainsKey("verbose") || request.Query.ContainsKey("text");
-
 static string? QueryPages(HttpRequest request)
 {
     if (!request.Query.TryGetValue("pages", out Microsoft.Extensions.Primitives.StringValues value))
@@ -1209,12 +1302,52 @@ static string InvalidJsonMessage(Exception ex)
     return "Invalid JSON body.";
 }
 
-static IResult FinishDebug(int teamId, string? key, string fileId, OcrResponse ocr, bool verbose, string mode)
+static IResult FinishDebug(
+    int teamId,
+    string? key,
+    string fileId,
+    OcrResponse ocr,
+    OcrPresentation presentation,
+    string mode,
+    OcrCallOptions? call)
 {
-    if (verbose)
+    if (presentation.View)
+    {
+        if (call is null || call.Rasters.Count == 0)
+        {
+            return Results.Json(
+                new ChallengeAckResponse { Ok = false, Error = "No page image is available for view." },
+                AppJsonContext.Relaxed.ChallengeAckResponse,
+                statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        string html = OcrCompareView.Html(call.Rasters);
+        return Results.Text(html, "text/html; charset=utf-8");
+    }
+
+    if (presentation.Overlay)
+    {
+        if (call is null || call.Rasters.Count == 0)
+        {
+            return Results.Json(
+                new ChallengeAckResponse { Ok = false, Error = "No page image is available for overlay." },
+                AppJsonContext.Relaxed.ChallengeAckResponse,
+                statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        OcrRasterPage page = OcrCompareView.SelectOverlay(call.Rasters, presentation.OverlayPage);
+        byte[] png = OcrOverlayImage.Draw(page);
+        return Results.Bytes(png, "image/png");
+    }
+
+    if (presentation.Bbox || presentation.Verbose)
     {
         return Results.Json(
-            OcrTextDebug.From(ocr, mode),
+            OcrTextDebug.From(
+                ocr,
+                mode,
+                includeLines: presentation.Bbox,
+                includeAllPages: OcrInput.IsImageDownloadMode(ocr.DownloadMode)),
             AppJsonContext.Relaxed.OcrTextDebugResponse);
     }
 

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace MiniOcr.Models;
@@ -34,11 +35,46 @@ public sealed class OcrDebugRequest
     /// </summary>
     [JsonConverter(typeof(PdfPageSpecJsonConverter))]
     public string? Pages { get; set; }
+
+    /// <summary>When true, the debug JSON includes per-line quads. Same as <c>?bbox=1</c>.</summary>
+    [JsonConverter(typeof(OcrFlagJsonConverter))]
+    public bool? Bbox { get; set; }
+
+    /// <summary>When true, the response is a PNG with line boxes drawn on one page. Same as <c>?overlay=1</c>.</summary>
+    [JsonConverter(typeof(OcrFlagJsonConverter))]
+    public bool? Overlay { get; set; }
+
+    /// <summary>When true, the response is an HTML image-to-text view. Same as <c>?view=1</c>. Wins over <see cref="Overlay"/>.</summary>
+    [JsonConverter(typeof(OcrFlagJsonConverter))]
+    public bool? View { get; set; }
+
+    /// <summary>1-based page for <see cref="Overlay"/>. Omit for the first processed page. Ignored when <see cref="View"/> is set.</summary>
+    public int? OverlayPage { get; set; }
+}
+
+/// <summary>One corner of a detector quad, in raster pixels of the page that was OCR'd.</summary>
+public sealed class OcrPoint
+{
+    public float X { get; set; }
+    public float Y { get; set; }
+}
+
+/// <summary>
+/// One local-Paddle text line. <see cref="Box"/> is the detector quad in the same
+/// order as <c>PaddleOcrDetectionBox</c> (point 0 through point 3).
+/// <see cref="Score"/> is <c>RecognitionScore</c> (softmax probability).
+/// </summary>
+public sealed class OcrLine
+{
+    public string Text { get; set; } = "";
+    public OcrPoint[] Box { get; set; } = [];
+    public float Score { get; set; }
 }
 
 /// <summary>
 /// Debug body for <c>POST /ocr?verbose=1</c> and <c>POST /ocr/upload?verbose=1</c>.
 /// <see cref="Pages"/> matches the competition result: pages with no rules are omitted.
+/// <c>bbox=1</c> and image <c>verbose=1</c> list every pipeline page instead.
 /// </summary>
 public sealed class OcrTextDebugResponse
 {
@@ -78,6 +114,11 @@ public sealed class OcrTextDebugPage
     public string Text { get; set; } = "";
     /// <summary><c>textLayer</c> when the PDF text was used, otherwise <c>ocr</c>.</summary>
     public string Source { get; set; } = "ocr";
+    /// <summary>
+    /// Local Paddle lines when <c>bbox=1</c>. Omitted for a text-layer page and when bbox was not requested.
+    /// An empty array means OCR ran and found no lines.
+    /// </summary>
+    public List<OcrLine>? Lines { get; set; }
     /// <summary>Contest rules for this page. Present only when the list has items.</summary>
     public List<ChallengeRule>? RuleList { get; set; }
 }
@@ -92,6 +133,11 @@ public sealed class OcrPageResult
     public double OcrMs { get; set; }
     /// <summary><c>textLayer</c> when the PDF text was used, otherwise <c>ocr</c>.</summary>
     public string Source { get; set; } = "ocr";
+    /// <summary>
+    /// Local Paddle lines. Set only when the caller asked for bbox, overlay, or view.
+    /// Never set for a text-layer page. Not part of the default JSON body.
+    /// </summary>
+    public List<OcrLine>? Lines { get; set; }
     /// <summary>Optional prebuilt contest rules (vision OCR). When set, mapper prefers these.</summary>
     public List<ChallengeRule>? RuleList { get; set; }
 }
@@ -251,4 +297,50 @@ public sealed class HealthResponse
 
     /// <summary>Present only when <c>cluster.enabled</c> is true. Omitted otherwise.</summary>
     public ClusterHealthInfo? Cluster { get; set; }
+}
+
+/// <summary>
+/// Accepts JSON <c>true</c>/<c>false</c>, <c>1</c>/<c>0</c>, or <c>"1"</c>/<c>"true"</c>/<c>"on"</c>
+/// for <c>bbox</c>, <c>overlay</c>, and <c>view</c>.
+/// </summary>
+public sealed class OcrFlagJsonConverter : JsonConverter<bool?>
+{
+    public override bool? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.Null:
+                return null;
+            case JsonTokenType.True:
+                return true;
+            case JsonTokenType.False:
+                return false;
+            case JsonTokenType.Number:
+                if (!reader.TryGetInt32(out int number))
+                    throw new JsonException("Flag is not a boolean.");
+                return number != 0;
+            case JsonTokenType.String:
+                return OcrFlagJsonConverter.IsTruthy(reader.GetString());
+            default:
+                throw new JsonException("Flag must be a boolean, 1, or 0.");
+        }
+    }
+
+    public override void Write(Utf8JsonWriter writer, bool? value, JsonSerializerOptions options)
+    {
+        if (value is null)
+            writer.WriteNullValue();
+        else
+            writer.WriteBooleanValue(value.Value);
+    }
+
+    internal static bool IsTruthy(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+            return true;
+        return !raw.Equals("0", StringComparison.Ordinal) &&
+            !raw.Equals("false", StringComparison.OrdinalIgnoreCase) &&
+            !raw.Equals("no", StringComparison.OrdinalIgnoreCase) &&
+            !raw.Equals("off", StringComparison.OrdinalIgnoreCase);
+    }
 }

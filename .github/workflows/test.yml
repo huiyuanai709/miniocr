@@ -51,6 +51,9 @@ jobs:
       - name: PDF text layer
         run: dotnet run -c Release --project tests/MiniOcr.TextLayerSmoke
 
+      - name: Image OCR, bbox, and overlay
+        run: dotnet run -c Release --project tests/MiniOcr.ImageOcrSmoke
+
   # Native AOT Metal path on Apple Silicon. Shaders are embedded resources;
   # this publish fails the job if ILC drops them or the session falls back to CPU.
   metal-smoke:
