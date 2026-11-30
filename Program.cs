@@ -17,6 +17,29 @@ if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PDFTOIMAGE_PARALLE
     Environment.Exit(1);
 }
 
+if (OcrCli.IsHelp(args))
+{
+    OcrCli.PrintHelp();
+    return;
+}
+
+// One-shot OCR and --compare must not build the web host, bind a port, or start
+// cluster / Nacos / challenge services. --urls keeps the server path below.
+if (OcrCompareRunner.IsRequested(args) || OcrCli.IsOneShot(args))
+{
+    using ILoggerFactory toolLogs = LoggerFactory.Create(logging =>
+    {
+        logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+        logging.SetMinimumLevel(LogLevel.Information);
+    });
+    ILogger toolLogger = toolLogs.CreateLogger("MiniOcr.Startup");
+    AppConfigStore.LoadResult toolConfig = AppConfigStore.LoadOrCreate(toolLogger);
+    Environment.ExitCode = OcrCompareRunner.IsRequested(args)
+        ? await OcrCompareRunner.RunAsync(args, toolConfig.Config, toolLogs)
+        : await OcrCli.RunAsync(args, toolConfig.Config, toolLogs);
+    return;
+}
+
 WebApplicationBuilder builder = WebApplication.CreateSlimBuilder(args);
 // CreateSlimBuilder ships without the template's appsettings.json, so every
 // cluster HTTP call is Information: hosting "Request starting/finished" plus
@@ -71,12 +94,6 @@ LlmRuntimeConfig llmConfig = AppConfigStore.ResolveLlm(appConfig);
 OcrRuntimeConfig runtimeConfig = OcrRuntimeConfig.FromAppConfig(appConfig);
 ClusterRuntimeConfig clusterConfig = ClusterRuntimeConfig.Resolve(appConfig);
 ChallengeRuntimeConfig challengeConfig = ChallengeRuntimeConfig.Resolve(appConfig);
-
-if (OcrCompareRunner.IsRequested(args))
-{
-    Environment.ExitCode = await OcrCompareRunner.RunAsync(args, appConfig, bootstrapLogs);
-    return;
-}
 
 string traceDirectory = Path.GetDirectoryName(Path.GetFullPath(configPath)) ?? Directory.GetCurrentDirectory();
 OcrTraceLog ocrTrace = OcrTraceLog.Create(bootstrapLogger, directory: traceDirectory);
@@ -1233,8 +1250,13 @@ app.MapGet("/", () => Results.Text(
     "  pages is optional and uses the same 1-based syntax as POST /ocr (or ?pages=). Omit it for the whole PDF.\n" +
     "  With MINIOCR_CHALLENGE_RESOURCE_DIR set, url may be omitted: fileId f1 reads {dir}/f1.pdf (read-only).\n" +
     "  → HTTP 200 {\"ok\":true} immediately; results POSTed async to callbackUrl\n" +
-    "CLI  MiniOcr --compare <pdf> [--pages N] [--dpi N]   wechat vs local, first N pages only → wechat-vs-local.txt\n" +
-    "     OCR of a file or URL is POST /ocr (pages=1-10 / 5-12 / 1,3,5-8). --compare --pages N is not that range.\n" +
+    "CLI  MiniOcr <file-or-url> [--pages 1-10|5-12|1,3,5-8] [--dpi N] [--bbox] [--overlay] [--view]\n" +
+    "                 [--overlay-page N] [--out file]\n" +
+    "     One shot. No port. PDF or png/jpeg/webp/bmp/tiff, local path or http(s) URL.\n" +
+    "     Stdout is page-text JSON. --bbox adds lines. --overlay writes a PNG. --view writes HTML.\n" +
+    "     Logs go to stderr. --help lists this and --compare. --urls still starts the server.\n" +
+    "     MiniOcr --compare <pdf> [--pages N] [--dpi N]   wechat vs local, first N pages only → wechat-vs-local.txt\n" +
+    "     --compare --pages N is the first N pages, not the 1-10 range above.\n" +
     $"Config: path={configPath} existed={configFileExisted} source={configLoad.PathSource} " +
     $"ocr.mode={runtimeConfig.Mode} model={(runtimeConfig.IsLlmMode || runtimeConfig.IsWeChatMode ? "" : ClusterRuntimeConfig.LocalModelName)} wechat={wechatStatus} llm.usable={llmConfig.IsUsable} apiKey={apiKeyStatus}\n" +
     "Env CONFIG: MINIOCR_CONFIG_PATH\n" +

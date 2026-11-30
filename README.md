@@ -66,6 +66,53 @@ cd artifacts/linux-x64
 dotnet run -c Release --urls http://127.0.0.1:5080
 ```
 
+## Command line
+
+OCR one local file or URL and exit. This does not open a port and does not start the cluster.
+
+```bash
+./MiniOcr /path/to/file.pdf
+./MiniOcr /path/to/page.png --bbox
+./MiniOcr /path/to/file.pdf --pages 1-3 --dpi 96 --out text.json
+./MiniOcr /path/to/page.png --overlay --out page.png
+./MiniOcr /path/to/page.png --view --out compare.html
+./MiniOcr --url http://127.0.0.1:8000/page.jpg --bbox --out text.json
+./MiniOcr --help
+./MiniOcr --urls http://0.0.0.0:5080
+```
+
+Windows:
+
+```bat
+MiniOcr.exe C:\scans\合同.pdf --pages 1-3 --bbox --out C:\scans\text.json
+MiniOcr.exe C:\scans\page.png --overlay --overlay-page 1 --out C:\scans\page.png
+MiniOcr.exe --urls http://0.0.0.0:5080
+```
+
+`--pages` uses the same syntax as `POST /ocr` (`1-10`, `5-12`, `1,3,5-8`). Stdout is JSON with each page's `text`. `--bbox` adds `lines` (`text`, `box`, `score`) for local Paddle. `--overlay` writes a PNG and `--view` writes the HTML comparison (`view` wins). Omit `--out` to write that body to stdout. Logs go to stderr. Text-layer pages omit `lines`. `wechat` and `llm` reject `--bbox`, `--overlay`, `--view`, and image input. `MiniOcr --compare <pdf> --pages N` is still the WeChat benchmark's first N pages, not this range.
+
+### 命令行
+
+直接识别一个本地文件或 URL，然后退出。不会监听端口，也不会加入集群。
+
+```bash
+./MiniOcr /path/to/file.pdf
+./MiniOcr /path/to/page.png --bbox
+./MiniOcr /path/to/file.pdf --pages 1-3 --dpi 96 --out text.json
+./MiniOcr /path/to/page.png --overlay --out page.png
+./MiniOcr /path/to/page.png --view --out compare.html
+```
+
+Windows 路径同样可用（含中文）：
+
+```bat
+MiniOcr.exe C:\scans\合同.pdf --pages 1-3 --bbox --out C:\scans\text.json
+MiniOcr.exe C:\scans\page.png --overlay --out C:\scans\page.png
+MiniOcr.exe --urls http://0.0.0.0:5080
+```
+
+`--pages` 和 HTTP 的页范围是同一套语法（`1-10`、`5-12`、`1,3,5-8`），不是 `--compare` 的「前 N 页」。默认标准输出是带每页 `text` 的 JSON。`--bbox` 加上行框。`--overlay` 写 PNG，`--view` 写对照 HTML。日志在标准错误。文本层页没有行框。`wechat` 和 `llm` 不能要行框、叠图或图片输入。`--urls` 仍然启动 HTTP 服务。
+
 ### 可选：单文件包（非 AOT）
 
 首次运行会把原生库解压到 `$HOME/.net/MiniOcr/<hash>/`。x64 上由 JIT 在运行时探测 AVX2 / AVX-512。
@@ -318,7 +365,7 @@ HTTP URL、并且这次任务没有分给集群时，走原来的 Range 会话�
 
 `?verbose=1` 多这几个字段：`requestedPages`、`processedPages`、`documentPages`、`pagesClamped`（只有被截短时出现）、`source`（下载方式）、`bytesFetched`。Range 会话还有 `rangeReads`。不带 `verbose` 时，只有请求里写了页范围，这些字段才会出现在每个文件的结果上；没写页范围的响应和以前相同。
 
-`MiniOcr --compare --pages N` 仍是对比工具的「前 N 页」，不是上面这个页范围。识别文件或 URL 用 `POST /ocr`。
+`MiniOcr --compare --pages N` 仍是对比工具的「前 N 页」，不是上面这个页范围。命令行识别用 `MiniOcr <文件或 URL> --pages 1-10`（见上面的「命令行」）。`POST /ocr` 的 `pages` 语法与它相同。
 
 ### 识别追踪日志
 

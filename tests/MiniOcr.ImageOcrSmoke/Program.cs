@@ -168,6 +168,86 @@ using (SKBitmap art = DrawLabel("1234"))
     TryExtraFormats(art);
 }
 
+Console.WriteLine("=== CLI one-shot ===");
+string project = Path.Combine(repo, "MiniOcr.csproj");
+string sample = Path.Combine(repo, "samples", "sample-multipage.pdf");
+CliResult help = await RunCli(project, temp, ["--help"], 30).ConfigureAwait(false);
+AssertTrue(help.ExitCode == 0, "help exits 0 (" + help.ExitCode + ")");
+AssertTrue(help.Stdout.Contains("MiniOcr <file-or-url>", StringComparison.Ordinal), "help lists the one-shot command");
+AssertTrue(help.Stdout.Contains("--compare", StringComparison.Ordinal), "help lists --compare");
+AssertTrue(help.Stdout.Contains("--urls", StringComparison.Ordinal), "help lists the server");
+AssertTrue(!help.Stdout.Contains("Now listening", StringComparison.Ordinal) &&
+           !help.Stderr.Contains("Now listening", StringComparison.Ordinal), "help does not bind a port");
+AssertTrue(!help.Stderr.Contains("Loading", StringComparison.Ordinal), "help does not load models");
+
+CliResult pdfCli = await RunCli(project, temp, [sample, "--pages", "1-1", "--dpi", "72"]).ConfigureAwait(false);
+AssertTrue(pdfCli.ExitCode == 0, "pdf cli exit " + pdfCli.ExitCode + " " + Tail(pdfCli.Stderr));
+using (JsonDocument pdfDoc = JsonDocument.Parse(pdfCli.Stdout))
+{
+    JsonElement pdfPages = pdfDoc.RootElement.GetProperty("pages");
+    AssertTrue(pdfPages.GetArrayLength() == 1, "cli --pages 1-1 returns one page");
+    AssertTrue((pdfPages[0].GetProperty("text").GetString() ?? "").Length > 0, "cli pdf json has page text");
+    AssertTrue(pdfPages[0].GetProperty("page").GetInt32() == 1, "cli page number stays 1");
+    AssertTrue(!HasName(pdfDoc.RootElement, "lines"), "cli pdf json has no lines");
+}
+AssertTrue(pdfCli.Stderr.Contains("ChineseV6Tiny", StringComparison.Ordinal), "model log is on stderr");
+AssertTrue(!pdfCli.Stdout.Contains("Loading", StringComparison.Ordinal), "stdout json has no load log");
+
+CliResult page2 = await RunCli(project, temp, [sample, "--pages", "2", "--dpi", "72"]).ConfigureAwait(false);
+AssertTrue(page2.ExitCode == 0, "cli --pages 2 exit " + page2.ExitCode + " " + Tail(page2.Stderr));
+using (JsonDocument page2Doc = JsonDocument.Parse(page2.Stdout))
+{
+    JsonElement only = page2Doc.RootElement.GetProperty("pages")[0];
+    AssertTrue(only.GetProperty("page").GetInt32() == 2, "cli --pages 2 keeps PDF page 2");
+    AssertTrue(page2Doc.RootElement.GetProperty("pages").GetArrayLength() == 1, "cli --pages 2 is one page");
+}
+
+CliResult boxedCli = await RunCli(project, temp, [pngPath, "--bbox"]).ConfigureAwait(false);
+AssertTrue(boxedCli.ExitCode == 0, "cli bbox exit " + boxedCli.ExitCode + " " + Tail(boxedCli.Stderr));
+int cliWidth = 0;
+int cliHeight = 0;
+using (JsonDocument boxedDoc = JsonDocument.Parse(boxedCli.Stdout))
+{
+    JsonElement cliPage = boxedDoc.RootElement.GetProperty("pages")[0];
+    cliWidth = cliPage.GetProperty("width").GetInt32();
+    cliHeight = cliPage.GetProperty("height").GetInt32();
+    string cliText = cliPage.GetProperty("text").GetString() ?? "";
+    AssertTrue(cliText.Length > 0, "cli image text (" + cliText + ")");
+    JsonElement cliLines = cliPage.GetProperty("lines");
+    string cliJoined = string.Join("\n", cliLines.EnumerateArray().Select(line => line.GetProperty("text").GetString()));
+    AssertTrue(cliJoined.Trim() == cliText, "cli joined line text matches page text");
+    foreach (JsonElement line in cliLines.EnumerateArray())
+    {
+        foreach (JsonElement point in line.GetProperty("box").EnumerateArray())
+        {
+            double x = point.GetProperty("x").GetDouble();
+            double y = point.GetProperty("y").GetDouble();
+            AssertTrue(x >= -2 && y >= -2 && x <= cliWidth + 2 && y <= cliHeight + 2, "cli box point lies in the image");
+        }
+    }
+}
+
+string overlayOut = Path.Combine(temp, "cli-overlay.png");
+CliResult overlayCli = await RunCli(project, temp, [pngPath, "--overlay", "--out", overlayOut]).ConfigureAwait(false);
+AssertTrue(overlayCli.ExitCode == 0, "cli overlay exit " + overlayCli.ExitCode + " " + Tail(overlayCli.Stderr));
+AssertTrue(File.Exists(overlayOut), "cli overlay wrote a png");
+using (SKBitmap overlayPng = SKBitmap.Decode(overlayOut) ?? throw new InvalidOperationException("cli overlay is not a png"))
+    AssertTrue(overlayPng.Width == cliWidth && overlayPng.Height == cliHeight, "cli overlay matches the image size");
+
+string viewOut = Path.Combine(temp, "cli-view.html");
+CliResult viewCli = await RunCli(project, temp, [pngPath, "--view", "--out", viewOut]).ConfigureAwait(false);
+AssertTrue(viewCli.ExitCode == 0, "cli view exit " + viewCli.ExitCode + " " + Tail(viewCli.Stderr));
+string viewHtml = File.ReadAllText(viewOut);
+AssertTrue(viewHtml.Contains("data:image/png;base64,", StringComparison.Ordinal), "cli view embeds the image");
+AssertTrue(viewHtml.Contains("<polygon", StringComparison.Ordinal), "cli view draws boxes");
+AssertTrue(viewHtml.Contains("mouseenter", StringComparison.Ordinal), "cli view highlights on hover");
+
+if (failed != 0)
+{
+    Console.WriteLine(failed + " failure(s) before the server.");
+    return 1;
+}
+
 using var imageHost = Serve(imagePort, pngBytes);
 using Process server = StartServer(repo, temp, port);
 using HttpClient http = new() { Timeout = TimeSpan.FromMinutes(3) };
@@ -176,6 +256,7 @@ try
 {
     await WaitReady(http, baseUrl, server).ConfigureAwait(false);
 
+    Console.WriteLine("=== server --urls still listens ===");
     Console.WriteLine("=== HTTP image text, bbox, overlay, view ===");
     using JsonDocument verbose = await PostJson(http, baseUrl + "/ocr?verbose=1", new OcrDebugRequest { Path = pngPath }).ConfigureAwait(false);
     string verboseText = PageText(verbose);
@@ -250,7 +331,6 @@ try
         "view svg uses the image pixel space");
 
     Console.WriteLine("=== PDF without bbox keeps the callback shape ===");
-    string sample = Path.Combine(repo, "samples", "sample-multipage.pdf");
     using JsonDocument pdf = await PostJson(http, baseUrl + "/ocr", new OcrDebugRequest { Path = sample, Dpi = 72 }).ConfigureAwait(false);
     AssertTrue(pdf.RootElement.TryGetProperty("result", out _), "pdf response has result");
     AssertTrue(pdf.RootElement.TryGetProperty("teamId", out _) && pdf.RootElement.TryGetProperty("key", out _), "pdf response has teamId and key");
@@ -485,6 +565,64 @@ static int FreePort()
     return port;
 }
 
+static async Task<CliResult> RunCli(string project, string temp, IReadOnlyList<string> args, int timeoutSeconds = 180)
+{
+    ProcessStartInfo info = new()
+    {
+        FileName = "dotnet",
+        WorkingDirectory = temp,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false,
+    };
+    info.ArgumentList.Add("run");
+    info.ArgumentList.Add("-c");
+    info.ArgumentList.Add("Release");
+    info.ArgumentList.Add("--no-build");
+    info.ArgumentList.Add("--project");
+    info.ArgumentList.Add(project);
+    info.ArgumentList.Add("--");
+    foreach (string arg in args)
+        info.ArgumentList.Add(arg);
+    info.Environment["MINIOCR_CONFIG_PATH"] = Path.Combine(temp, "cli-config.json");
+    info.Environment["MINIOCR_OCR_TRACE"] = "0";
+    info.Environment["MINIOCR_ENGINES"] = "1";
+    info.Environment["MINIOCR_RENDER_MODE"] = "inprocess";
+    info.Environment["MINIOCR_OCR_BACKEND"] = "cpu";
+    info.Environment["DOTNET_NOLOGO"] = "1";
+    using Process process = new() { StartInfo = info };
+    process.Start();
+    Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+    Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+    using CancellationTokenSource cts = new(TimeSpan.FromSeconds(timeoutSeconds));
+    try
+    {
+        await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+    }
+    catch (OperationCanceledException)
+    {
+        try
+        {
+            process.Kill(entireProcessTree: true);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("cli stop: " + ex.Message);
+        }
+
+        return new CliResult(-1, "", "timeout");
+    }
+
+    return new CliResult(process.ExitCode, await stdoutTask.ConfigureAwait(false), await stderrTask.ConfigureAwait(false));
+}
+
+static string Tail(string text)
+{
+    if (text.Length <= 400)
+        return text.Replace('\n', ' ');
+    return text[^400..].Replace('\n', ' ');
+}
+
 static Process StartServer(string repo, string temp, int port)
 {
     ProcessStartInfo info = new()
@@ -584,3 +722,5 @@ static HttpListener Serve(int port, byte[] png)
     });
     return listener;
 }
+
+readonly record struct CliResult(int ExitCode, string Stdout, string Stderr);
