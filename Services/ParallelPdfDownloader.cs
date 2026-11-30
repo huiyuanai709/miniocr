@@ -24,6 +24,9 @@ public sealed class ParallelPdfDownloader
         _logger = logger;
     }
 
+    /// <summary>The client registered for PDF and image downloads.</summary>
+    internal HttpClient Http => _http;
+
     public sealed record DownloadResult(RentedBuffer Buffer, string Mode, double ElapsedMs);
 
     public Task<DownloadResult> DownloadAsync(string url, CancellationToken ct) =>

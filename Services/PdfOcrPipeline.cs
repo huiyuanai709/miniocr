@@ -87,19 +87,144 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
     private bool UseNativeGrayPixels =>
         _engine is not null && _config.IsParallelRender && !_config.IsLlmMode && !_config.IsWeChatMode;
 
-    public Task<OcrResponse> ProcessAsync(
+    internal Task<OcrResponse> ProcessAsync(
         RentedBuffer pdf,
         double downloadMs,
         string downloadMode,
         CancellationToken ct,
         int? dpiOverride = null,
         string? sourceUrl = null,
-        PdfPageSpec? pages = null)
+        PdfPageSpec? pages = null,
+        OcrCallOptions? call = null)
     {
         Stopwatch totalSw = Stopwatch.StartNew();
         byte[] array = pdf.DangerousGetArray();
         int length = pdf.Length;
-        return ProcessCoreAsync(array, length, downloadMs, downloadMode, totalSw, dpiOverride, sourceUrl, pages, ct, onOcrReady: null, onGpuReady: null);
+        return ProcessCoreAsync(array, length, downloadMs, downloadMode, totalSw, dpiOverride, sourceUrl, pages, ct, onOcrReady: null, onGpuReady: null, call: call);
+    }
+
+    /// <summary>
+    /// One raster file (png, jpeg, webp, bmp, or the first TIFF frame). Page number is 1.
+    /// The image is not rescaled; <c>dpi</c> in the response is 0 and width/height are the
+    /// decoded pixels, after EXIF orientation and flattening alpha onto white.
+    /// </summary>
+    internal async Task<OcrResponse> ProcessImageAsync(
+        byte[] encoded,
+        double downloadMs,
+        string downloadMode,
+        CancellationToken ct,
+        PdfPageSpec? pages = null,
+        OcrCallOptions? call = null)
+    {
+        if (_config.IsLlmMode || _config.IsWeChatMode)
+            throw new InvalidOperationException(OcrPresentation.ImageLocalOnlyMessage(_config.Mode));
+        if (_engine is null)
+            throw new InvalidOperationException("Image OCR requires the local Paddle engine.");
+
+        PdfPageWindow? window = null;
+        if (pages is not null)
+        {
+            try
+            {
+                window = pages.Resolve(1);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new ArgumentException(
+                    ex.Message.Replace("this PDF", "this image", StringComparison.Ordinal),
+                    ex);
+            }
+        }
+
+        if (call is { CaptureRaster: true })
+        {
+            if (call.RasterPage is int overlayPage && overlayPage != 1)
+                throw new InvalidOperationException($"overlayPage {overlayPage} is outside this image (1 page).");
+            if (call.FirstPageOnly)
+                call.RasterPage = 1;
+        }
+
+        Stopwatch totalSw = Stopwatch.StartNew();
+        Stopwatch decodeSw = Stopwatch.StartNew();
+        SKBitmap bitmap = OcrInput.Decode(encoded);
+        decodeSw.Stop();
+        using PageImage image = PageImage.FromBitmap(bitmap);
+        s_gpuJob.Value = new GpuJob();
+        try
+        {
+            string text;
+            List<OcrLine>? lines = null;
+            Stopwatch ocrSw = Stopwatch.StartNew();
+            if (call is { CaptureLines: true })
+            {
+                LocalOcrText hit = await RecognizeLocalDetailedAsync(image, ct).ConfigureAwait(false);
+                text = hit.Text;
+                lines = hit.Lines;
+            }
+            else
+            {
+                text = await RecognizeLocalAsync(image, ct).ConfigureAwait(false);
+                text = text.Replace("\r", "").Trim();
+            }
+
+            ocrSw.Stop();
+            double decodeMs = decodeSw.Elapsed.TotalMilliseconds;
+            OcrPageResult page = new()
+            {
+                Page = 1,
+                Width = bitmap.Width,
+                Height = bitmap.Height,
+                Text = text,
+                Source = PdfTextLayer.SourceOcr,
+                RasterizeMs = Math.Round(decodeMs, 1),
+                OcrMs = Math.Round(ocrSw.Elapsed.TotalMilliseconds, 1),
+                Lines = lines,
+            };
+            if (call is { CaptureRaster: true })
+            {
+                call.AddRaster(OcrRaster.FromBitmap(bitmap, 1, text, lines, PdfTextLayer.SourceOcr));
+            }
+
+            using CancellationTokenSource llmCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            LlmEntityExtractor.LlmExtractionSession? ner = _llm is { IsUsable: true }
+                ? _llm.Begin(1, llmCts.Token)
+                : null;
+            ner?.Add(page);
+            OcrPageResult[] holder = [page];
+            (LlmExtractionResult nerResult, NerStages nerStages) = await ExtractEntitiesAsync(holder, ner).ConfigureAwait(false);
+            OcrEntities entities = AttachModelPages(holder, nerResult);
+            totalSw.Stop();
+            OcrResponse response = new()
+            {
+                Ok = true,
+                PageCount = 1,
+                PdfBytes = 0,
+                DownloadMode = downloadMode,
+                Dpi = 0,
+                Timings = MakeTimings(downloadMs, decodeMs, ocrSw.Elapsed.TotalMilliseconds, totalSw.Elapsed.TotalMilliseconds, 0, nerStages),
+                Pages = [page],
+                Entities = entities,
+                TextLayerMode = "off",
+                TextLayerPageCount = 0,
+                OcrPageCount = 1,
+            };
+            ApplyPageWindow(response, window, remote: null, pdfByteCount: encoded.Length);
+            LogTextHash(holder);
+            LogOcrStages(response.Timings);
+            _logger.LogInformation(
+                "Image OCR done: {W}x{H} chars={Chars} lines={Lines} ocrMs={Ms:F1} mode={Mode}",
+                bitmap.Width,
+                bitmap.Height,
+                text.Length,
+                lines?.Count ?? 0,
+                ocrSw.Elapsed.TotalMilliseconds,
+                downloadMode);
+            return response;
+        }
+        finally
+        {
+            s_gpuJob.Value = null;
+        }
     }
 
     /// <summary>
@@ -108,14 +233,15 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
     /// <see cref="PdfOcrRun.Response"/>. The caller must keep <paramref name="pdf"/> alive
     /// until <see cref="PdfOcrRun.Response"/> completes.
     /// </summary>
-    public PdfOcrRun Start(
+    internal PdfOcrRun Start(
         RentedBuffer pdf,
         double downloadMs,
         string downloadMode,
         CancellationToken ct,
         int? dpiOverride = null,
         string? sourceUrl = null,
-        PdfPageSpec? pages = null)
+        PdfPageSpec? pages = null,
+        OcrCallOptions? call = null)
     {
         TaskCompletionSource ocrGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource nextGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -142,7 +268,8 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
                         ocrGate.TrySetResult();
                         ReleaseNext("ocr-complete");
                     },
-                    () => ReleaseNext("gpu-room")).ConfigureAwait(false);
+                    () => ReleaseNext("gpu-room"),
+                    call: call).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -172,7 +299,8 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
         CancellationToken ct,
         Action? onOcrReady,
         Action? onGpuReady,
-        PdfRemoteDocument? remote = null)
+        PdfRemoteDocument? remote = null,
+        OcrCallOptions? call = null)
     {
         try
         {
@@ -214,8 +342,22 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
                 resolved.Clamped);
         }
 
+        bool geometry = call is { CaptureLines: true };
+        if (geometry)
+        {
+            if (_config.IsLlmMode || _config.IsWeChatMode)
+                throw new InvalidOperationException(OcrPresentation.LocalOnlyMessage(_config.Mode));
+            PrepareRasterCapture(call!, pageCount, selected, window);
+            if (_cluster?.ShouldDistribute() == true)
+            {
+                _logger.LogInformation(
+                    "bbox/overlay/view stays on this process; cluster distribution remains text-only.");
+            }
+        }
+
         // No cluster config (or no remote nodes) keeps the single-node path below unchanged.
-        if (_cluster?.ShouldDistribute() == true)
+        // Geometry stays local: cluster workers still return text only.
+        if (_cluster?.ShouldDistribute() == true && !geometry)
         {
             _logger.LogInformation(
                 "OCR pipeline (cluster): {Pages} pages, {Bytes} bytes PDF, dpi={Dpi}, mode={Mode}",
@@ -264,7 +406,8 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
             onOcrReady: onOcrReady,
             remote: remote,
             selected: selected,
-            window: window)
+            window: window,
+            call: call)
             .ConfigureAwait(false);
         }
         finally
@@ -294,12 +437,13 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
     /// A full-download buffer uses the existing pipeline, including parallel workers.
     /// The caller keeps <paramref name="remote"/> alive until <see cref="PdfOcrRun.Response"/> completes.
     /// </summary>
-    public PdfOcrRun Start(
+    internal PdfOcrRun Start(
         PdfRemoteDocument remote,
         CancellationToken ct,
         int? dpiOverride = null,
         string? sourceUrl = null,
-        PdfPageSpec? pages = null)
+        PdfPageSpec? pages = null,
+        OcrCallOptions? call = null)
     {
         if (!remote.IsPartial || remote.Session is null)
         {
@@ -332,7 +476,8 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
                         ReleaseNext("ocr-complete");
                     },
                     () => ReleaseNext("gpu-room"),
-                    remote).ConfigureAwait(false);
+                    remote,
+                    call).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -542,6 +687,18 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
 
     private async Task<string> RecognizeLocalAsync(PageImage image, CancellationToken ct)
     {
+        PaddleOcrResult result = await RunLocalResultAsync(image, ct).ConfigureAwait(false);
+        return OcrLines.PageText(result);
+    }
+
+    private async Task<LocalOcrText> RecognizeLocalDetailedAsync(PageImage image, CancellationToken ct)
+    {
+        PaddleOcrResult result = await RunLocalResultAsync(image, ct).ConfigureAwait(false);
+        return OcrLines.From(result);
+    }
+
+    private async Task<PaddleOcrResult> RunLocalResultAsync(PageImage image, CancellationToken ct)
+    {
         if (image.Pixels is { } pixels)
         {
             ImagePixelFormat format = pixels.ColorType == SKColorType.Gray8
@@ -551,20 +708,19 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
             int height = pixels.Height;
             int stride = pixels.RowBytes;
             ReadOnlyMemory<byte> memory = pixels.Pixels;
-            PaddleOcrResult result = await _engine!.UseAsync(
+            return await _engine!.UseAsync(
                 ocr => TrackGpu(ocr, () => ocr.Run(memory.Span, width, height, stride, format)),
                 ct).ConfigureAwait(false);
-            return result.Text?.Replace("\r", "").Trim() ?? "";
         }
 
         SKBitmap bitmap = image.RequireBitmap();
         if (bitmap.ColorType == SKColorType.Gray8)
-            return await RunBitmapAsync(bitmap, ImagePixelFormat.Gray8, ct).ConfigureAwait(false);
+            return await RunBitmapResultAsync(bitmap, ImagePixelFormat.Gray8, ct).ConfigureAwait(false);
 
         EnsureBgra8888(bitmap, out SKBitmap working, out bool ownedWorking);
         try
         {
-            return await RunBitmapAsync(working, ImagePixelFormat.Bgra32, ct).ConfigureAwait(false);
+            return await RunBitmapResultAsync(working, ImagePixelFormat.Bgra32, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -573,14 +729,14 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
         }
     }
 
-    private async Task<string> RunBitmapAsync(SKBitmap bitmap, ImagePixelFormat format, CancellationToken ct)
+    private async Task<PaddleOcrResult> RunBitmapResultAsync(SKBitmap bitmap, ImagePixelFormat format, CancellationToken ct)
     {
         int width = bitmap.Width;
         int height = bitmap.Height;
         int stride = bitmap.RowBytes;
         IntPtr pixels = bitmap.GetPixels();
         int byteCount = stride * height;
-        PaddleOcrResult result = await _engine!.UseAsync(ocr =>
+        return await _engine!.UseAsync(ocr =>
         {
             unsafe
             {
@@ -591,7 +747,6 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
                 return value;
             }
         }, ct).ConfigureAwait(false);
-        return result.Text?.Replace("\r", "").Trim() ?? "";
     }
 
     private async Task<OcrResponse> ProcessWithTextEngineAsync(
@@ -609,7 +764,8 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
         Action? onOcrReady,
         PdfRemoteDocument? remote,
         int[]? selected,
-        PdfPageWindow? window)
+        PdfPageWindow? window,
+        OcrCallOptions? call = null)
     {
         s_gpuJob.Value = new GpuJob();
         try
@@ -654,9 +810,27 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
                     Stopwatch ocrSw = Stopwatch.StartNew();
                     int width = bitmap.Width;
                     int height = bitmap.Height;
-                    string pageText = await recognize(bitmap, ct).ConfigureAwait(false);
+                    string pageText;
+                    List<OcrLine>? lines = null;
+                    if (call is { CaptureLines: true } && string.Equals(modeLabel, "local", StringComparison.Ordinal))
+                    {
+                        LocalOcrText hit = await RecognizeLocalDetailedAsync(bitmap, ct).ConfigureAwait(false);
+                        pageText = hit.Text;
+                        lines = hit.Lines;
+                    }
+                    else
+                    {
+                        pageText = await recognize(bitmap, ct).ConfigureAwait(false);
+                        pageText = pageText.Replace("\r", "").Trim();
+                    }
+
                     ocrSw.Stop();
-                    pageText = pageText.Replace("\r", "").Trim();
+                    if (call is { CaptureRaster: true } &&
+                        (call.RasterPage is null || call.RasterPage == index + 1))
+                    {
+                        call.AddRaster(OcrRaster.FromPage(
+                            bitmap, index + 1, pageText, lines, PdfTextLayer.SourceOcr));
+                    }
 
                     pages[index] = new OcrPageResult
                     {
@@ -667,6 +841,7 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
                         Source = PdfTextLayer.SourceOcr,
                         RasterizeMs = Math.Round(rasterMs, 1),
                         OcrMs = Math.Round(ocrSw.Elapsed.TotalMilliseconds, 1),
+                        Lines = lines,
                     };
 
                     lock (timingLock)
@@ -776,6 +951,12 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
                 ocrTotal,
                 msPerPage,
                 preview);
+        }
+
+        if (call is { CaptureRaster: true })
+        {
+            await CaptureTextLayerRastersAsync(
+                pdfBytes, pdfByteCount, remote, renderOptions, pages, selected, call, ct).ConfigureAwait(false);
         }
 
         OcrResponse response = new()
@@ -1931,6 +2112,116 @@ public sealed class PdfOcrPipeline : IAsyncDisposable
         }
 
         return Task.FromResult(sw.Elapsed.TotalMilliseconds);
+    }
+
+    private static void PrepareRasterCapture(
+        OcrCallOptions call,
+        int pageCount,
+        int[]? selected,
+        PdfPageWindow? window)
+    {
+        int rasterCount = selected?.Length ?? pageCount;
+        if (call.RasterPage is int overlayPage)
+        {
+            if (overlayPage < 1 || overlayPage > pageCount)
+                throw new InvalidOperationException($"overlayPage {overlayPage} is outside this PDF (1-{pageCount}).");
+            if (selected is not null && Array.BinarySearch(selected, overlayPage - 1) < 0)
+            {
+                throw new InvalidOperationException(
+                    $"overlayPage {overlayPage} is outside the requested pages ({window?.Processed}).");
+            }
+        }
+        else if (call.FirstPageOnly)
+        {
+            int first = selected is { Length: > 0 } ? selected[0] : 0;
+            call.RasterPage = first + 1;
+        }
+        else if (call.CaptureRaster && rasterCount > OcrCallOptions.MaxViewPages)
+        {
+            throw new InvalidOperationException(
+                $"view embeds at most {OcrCallOptions.MaxViewPages} pages; pass pages= to narrow the request.");
+        }
+    }
+
+    /// <summary>
+    /// Text-layer pages were not rasterized for OCR. Overlay and view still need that
+    /// page image, with no line boxes.
+    /// </summary>
+    private async Task CaptureTextLayerRastersAsync(
+        byte[] pdfBytes,
+        int pdfLength,
+        PdfRemoteDocument? remote,
+        RenderOptions renderOptions,
+        OcrPageResult?[] pages,
+        int[]? selected,
+        OcrCallOptions call,
+        CancellationToken ct)
+    {
+        List<int> missing = [];
+        for (int i = 0; i < pages.Length; i++)
+        {
+            if (selected is not null && Array.BinarySearch(selected, i) < 0)
+                continue;
+            if (pages[i] is not { } page)
+                continue;
+            if (!string.Equals(page.Source, PdfTextLayer.SourceTextLayer, StringComparison.Ordinal))
+                continue;
+            int pageNo = i + 1;
+            if (call.RasterPage is not null && call.RasterPage != pageNo)
+                continue;
+            if (call.HasRaster(pageNo))
+                continue;
+            missing.Add(i);
+        }
+
+        if (missing.Count == 0)
+            return;
+
+        if (remote?.Session is { } session)
+        {
+            await remote.RenderGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                using IEnumerator<SKBitmap> enumerator = session.RenderPages(missing, renderOptions).GetEnumerator();
+                TakeRasters(enumerator, missing, pages, call);
+            }
+            finally
+            {
+                remote.RenderGate.Release();
+            }
+
+            return;
+        }
+
+        if (pdfLength <= 0)
+            return;
+
+        using MemoryStream stream = new(pdfBytes, 0, pdfLength, writable: false, publiclyVisible: true);
+        using IEnumerator<SKBitmap> images =
+            Conversion.ToImages(stream, missing, leaveOpen: true, options: renderOptions).GetEnumerator();
+        TakeRasters(images, missing, pages, call);
+    }
+
+    private static void TakeRasters(
+        IEnumerator<SKBitmap> images,
+        List<int> zeroBased,
+        OcrPageResult?[] pages,
+        OcrCallOptions call)
+    {
+        for (int i = 0; i < zeroBased.Count; i++)
+        {
+            if (!images.MoveNext())
+                throw new InvalidOperationException("PDF render did not yield a text-layer page image.");
+            using SKBitmap bitmap = images.Current;
+            int index = zeroBased[i];
+            OcrPageResult? page = pages[index];
+            call.AddRaster(OcrRaster.FromBitmap(
+                bitmap,
+                index + 1,
+                page?.Text ?? "",
+                lines: null,
+                PdfTextLayer.SourceTextLayer));
+        }
     }
 
     private static void PlacePrepared(

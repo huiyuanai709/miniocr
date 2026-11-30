@@ -2,7 +2,7 @@
 
 本机 PDF OCR 工具。基于 [SimdPaddleOCR](https://github.com/huiyuanai709/SimdPaddleOCR)（上游 [sdcb/SimdPaddleOCR](https://github.com/sdcb/SimdPaddleOCR)）的 **Native AOT** HTTP 服务（**.NET 11 GA / `net11.0`**）。
 
-默认是**一个进程、CPU、`ChineseV6Tiny`**。把 PDF 路径或 URL 交给 `POST /ocr`，按页栅格化（Gray8）并识别，返回每页文本。文件不超过 300 MB。人名和公司名可以交给可选的 OpenAI 兼容接口，也可以在配置里打开启发式回退。
+默认是**一个进程、CPU、`ChineseV6Tiny`**。把 PDF 或图片的路径、URL 交给 `POST /ocr`，识别后返回文本。PDF 按页栅格化（Gray8），不超过 300 MB。图片（png、jpeg、webp、bmp、tiff）是一页，不超过 50 MB。人名和公司名可以交给可选的 OpenAI 兼容接口，也可以在配置里打开启发式回退。
 
 多进程集群仍然可以开，用来把同一台机器上的几个进程拼在一起。它不是默认用法，也不需要 GPU。
 
@@ -65,6 +65,53 @@ cd artifacts/linux-x64
 ```bash
 dotnet run -c Release --urls http://127.0.0.1:5080
 ```
+
+## Command line
+
+OCR one local file or URL and exit. This does not open a port and does not start the cluster.
+
+```bash
+./MiniOcr /path/to/file.pdf
+./MiniOcr /path/to/page.png --bbox
+./MiniOcr /path/to/file.pdf --pages 1-3 --dpi 96 --out text.json
+./MiniOcr /path/to/page.png --overlay --out page.png
+./MiniOcr /path/to/page.png --view --out compare.html
+./MiniOcr --url http://127.0.0.1:8000/page.jpg --bbox --out text.json
+./MiniOcr --help
+./MiniOcr --urls http://0.0.0.0:5080
+```
+
+Windows:
+
+```bat
+MiniOcr.exe C:\scans\合同.pdf --pages 1-3 --bbox --out C:\scans\text.json
+MiniOcr.exe C:\scans\page.png --overlay --overlay-page 1 --out C:\scans\page.png
+MiniOcr.exe --urls http://0.0.0.0:5080
+```
+
+`--pages` uses the same syntax as `POST /ocr` (`1-10`, `5-12`, `1,3,5-8`). Stdout is JSON with each page's `text`. `--bbox` adds `lines` (`text`, `box`, `score`) for local Paddle. `--overlay` writes a PNG and `--view` writes the HTML comparison (`view` wins). Omit `--out` to write that body to stdout. Logs go to stderr. Text-layer pages omit `lines`. `wechat` and `llm` reject `--bbox`, `--overlay`, `--view`, and image input. `MiniOcr --compare <pdf> --pages N` is still the WeChat benchmark's first N pages, not this range.
+
+### 命令行
+
+直接识别一个本地文件或 URL，然后退出。不会监听端口，也不会加入集群。
+
+```bash
+./MiniOcr /path/to/file.pdf
+./MiniOcr /path/to/page.png --bbox
+./MiniOcr /path/to/file.pdf --pages 1-3 --dpi 96 --out text.json
+./MiniOcr /path/to/page.png --overlay --out page.png
+./MiniOcr /path/to/page.png --view --out compare.html
+```
+
+Windows 路径同样可用（含中文）：
+
+```bat
+MiniOcr.exe C:\scans\合同.pdf --pages 1-3 --bbox --out C:\scans\text.json
+MiniOcr.exe C:\scans\page.png --overlay --out C:\scans\page.png
+MiniOcr.exe --urls http://0.0.0.0:5080
+```
+
+`--pages` 和 HTTP 的页范围是同一套语法（`1-10`、`5-12`、`1,3,5-8`），不是 `--compare` 的「前 N 页」。默认标准输出是带每页 `text` 的 JSON。`--bbox` 加上行框。`--overlay` 写 PNG，`--view` 写对照 HTML。日志在标准错误。文本层页没有行框。`wechat` 和 `llm` 不能要行框、叠图或图片输入。`--urls` 仍然启动 HTTP 服务。
 
 ### 可选：单文件包（非 AOT）
 
@@ -215,8 +262,8 @@ curl -sS -X POST http://127.0.0.1:5080/challenge \
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/health` | 进程、配置路径和当前 OCR 开关。`ocr.mode=local` 时 `ocrModel` 为 `ChineseV6Tiny`；集群打开时 `cluster.model` 同样是这个名字 |
-| `POST` | `/ocr` | 同步识别。JSON 里给 `url`，或 `files`，或本机 `path` |
-| `POST` | `/ocr/upload` | `multipart` 上传一个 PDF |
+| `POST` | `/ocr` | 同步识别。JSON 里给 `url`，或 `files`，或本机 `path`。PDF 或图片 |
+| `POST` | `/ocr/upload` | `multipart` 上传一个 PDF 或图片，也可以表单 `path=` |
 | `GET` | `/` | 纯文本接口说明 |
 
 ```bash
@@ -232,7 +279,73 @@ curl -sS -X POST http://127.0.0.1:5080/ocr/upload \
   -F "file=@samples/sample-multipage.pdf;type=application/pdf"
 ```
 
-`?verbose=1` 时响应带有规则的页的文本、耗时和 `ruleList`，没有规则的页不出现，页码保持不变。本机文件用 `{"path":"/absolute/path/to/file.pdf"}`。
+`?verbose=1` 时，PDF 响应仍只带有规则的页的文本、耗时和 `ruleList`，没有规则的页不出现，页码保持不变。图片的 `verbose=1` 会返回这一页的文本（图片通常没有竞赛规则）。本机文件用 `{"path":"/absolute/path/to/file.pdf"}`。
+
+### 图片、行框和对照
+
+不带 `bbox`、`overlay`、`view` 时，JSON 和以前一样（竞赛回调，或 `verbose=1` 的页文本）。默认模型仍是 `ChineseV6Tiny`。
+
+图片和 PDF 走同一组地址：`POST /ocr` 的 `path`、`url`、`files[].url`，以及 `POST /ocr/upload` 的文件或 `path=`。扩展名或文件头决定类型。支持 png、jpeg/jpg、webp、bmp、tiff（只解码第一帧）。图片是 `page: 1`。`pages` 仍用原来的语法；一张图只有第 1 页，请求 `2` 会 400，`1-10` 会处理第 1 页并带 `pagesClamped`。
+
+限制：图片文件 50 MB；解码后单边不超过 8192，总像素不超过 4000 万（与本地引擎上限一致）。透明通道铺到白底上。JPEG 的 EXIF 方向会先转正，`width` / `height` 和行框都是转正之后的像素。`dpi` 不会缩放图片，响应里的 `dpi` 为 `0`。灰图（Gray8）按 Gray8 送进本地引擎，彩图走原来的 BGRA 路径。`ocr.mode` 不是 `local` 时，图片输入返回 400。
+
+`bbox=1`（查询、JSON `"bbox": true` 或 `1`、表单 `bbox=1`）只在本地 Paddle 上有效。响应改成和 `verbose` 相同的调试 JSON，但列出管道留下的每一页（不只是有规则的页），并在 OCR 页上加 `lines`：
+
+```json
+{
+  "page": 1,
+  "width": 640,
+  "height": 160,
+  "text": "HELLO",
+  "source": "ocr",
+  "lines": [
+    {
+      "text": "HELLO",
+      "box": [
+        { "x": 12.0, "y": 40.0 },
+        { "x": 180.0, "y": 41.0 },
+        { "x": 179.0, "y": 90.0 },
+        { "x": 11.0, "y": 89.0 }
+      ],
+      "score": 0.99
+    }
+  ]
+}
+```
+
+`box` 的四个点就是库里的 `PaddleOcrDetectionBox`（点 0 到点 3），单位是这一页栅格图的像素，和同页的 `width` / `height` 是同一张图。`score` 是 `RecognitionScore`（softmax 概率），不另设阈值，也不改默认识别行为。页 `text` 仍是各行文本用换行拼起来再去掉首尾空白。没有检出时 `lines` 是 `[]`。
+
+PDF 文本层（`source: textLayer`）没有 OCR 框：`lines` 省略，`source` 保留。需要框时把 `MINIOCR_OCR_TEXT_LAYER=off`。`wechat` 和 `llm` 没有 Paddle 行框，请求 `bbox`、`overlay` 或 `view` 返回 400，说明当前 `ocr.mode`。印章逻辑没有加回来。
+
+`overlay=1` 返回 `image/png`：原图上画出行框和行号（品红色）。`overlayPage` 选 1-based 页，省略则用本次实际处理的第一页。`view=1` 返回一页静态 HTML（图片到 OCR 对照）：左边是原图像素，SVG 框用同一套坐标，右边是文本和 score；悬停或点击一行会高亮对应的框。`view` 优先于 `overlay`。HTML 最多嵌 12 页，更多页要先用 `pages=` 缩小。文本层的页会给出栅格图，但没有框。
+
+集群挑战任务仍只要文本。`/ocr` 上的 bbox / overlay / view 留在收到请求的这个进程里，不会分发给 worker。
+
+```bash
+curl -sS -X POST 'http://127.0.0.1:5080/ocr?verbose=1' \
+  -H 'Content-Type: application/json' \
+  -d '{"path":"/absolute/path/to/page.png"}'
+
+curl -sS -X POST 'http://127.0.0.1:5080/ocr?bbox=1' \
+  -H 'Content-Type: application/json' \
+  -d '{"path":"/absolute/path/to/page.png"}'
+
+curl -sS -X POST 'http://127.0.0.1:5080/ocr?bbox=1' \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"http://127.0.0.1:8000/page.jpg"}'
+
+curl -sS -X POST 'http://127.0.0.1:5080/ocr/upload?bbox=1' \
+  -F 'file=@page.jpg;type=image/jpeg'
+
+curl -sS -D - -o page-overlay.png \
+  -X POST 'http://127.0.0.1:5080/ocr/upload?overlay=1&overlayPage=1' \
+  -F 'file=@samples/sample-multipage.pdf;type=application/pdf'
+
+curl -sS -X POST 'http://127.0.0.1:5080/ocr?view=1' \
+  -H 'Content-Type: application/json' \
+  -d '{"path":"/absolute/path/to/page.png"}' \
+  -o compare.html
+```
 
 ### 只识别一部分页
 
@@ -252,7 +365,7 @@ HTTP URL、并且这次任务没有分给集群时，走原来的 Range 会话�
 
 `?verbose=1` 多这几个字段：`requestedPages`、`processedPages`、`documentPages`、`pagesClamped`（只有被截短时出现）、`source`（下载方式）、`bytesFetched`。Range 会话还有 `rangeReads`。不带 `verbose` 时，只有请求里写了页范围，这些字段才会出现在每个文件的结果上；没写页范围的响应和以前相同。
 
-`MiniOcr --compare --pages N` 仍是对比工具的「前 N 页」，不是上面这个页范围。识别文件或 URL 用 `POST /ocr`。
+`MiniOcr --compare --pages N` 仍是对比工具的「前 N 页」，不是上面这个页范围。命令行识别用 `MiniOcr <文件或 URL> --pages 1-10`（见上面的「命令行」）。`POST /ocr` 的 `pages` 语法与它相同。
 
 ### 识别追踪日志
 
